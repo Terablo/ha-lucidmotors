@@ -13,6 +13,7 @@ from lucidmotors.const import (
 )
 
 from homeassistant.components.climate import (
+    ATTR_HVAC_MODE,
     PRESET_NONE,
     ClimateEntity,
     ClimateEntityDescription,
@@ -20,7 +21,7 @@ from homeassistant.components.climate import (
     HVACMode,
     HVACAction,
 )
-from homeassistant.const import UnitOfTemperature
+from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
@@ -104,6 +105,8 @@ class LucidClimate(LucidBaseEntity, ClimateEntity):
         self._attr_unique_id = f"{vehicle.config.vin}-{description.key}"
         self._attr_hvac_mode = None
         self._attr_preset_mode = PRESET_NONE
+        # Target chosen while climate is off, for the next start
+        self._next_target: Optional[float] = None
 
     @callback
     def _handle_coordinator_update(self) -> None:
@@ -118,6 +121,14 @@ class LucidClimate(LucidBaseEntity, ClimateEntity):
         self._attr_target_temperature = (
             self.vehicle.state.hvac.front_left_set_temperature
         )
+
+        if self.vehicle.state.hvac.power in (
+            HvacPower.HVAC_ON,
+            HvacPower.HVAC_PRECONDITION,
+        ):
+            self._next_target = None
+        elif self._next_target is not None:
+            self._attr_target_temperature = self._next_target
 
         match self.vehicle.state.hvac.power:
             case HvacPower.HVAC_ON | HvacPower.HVAC_PRECONDITION:
@@ -142,10 +153,12 @@ class LucidClimate(LucidBaseEntity, ClimateEntity):
                     else:
                         self._attr_hvac_action = HVACAction.HEATING
             case HvacPower.HVAC_OFF:
+                # A target can be chosen before starting: the car takes the
+                # temperature and the power state in one request.
                 self._attr_hvac_action = HVACAction.OFF
                 self._attr_hvac_mode = HVACMode.OFF
-                self._attr_supported_features &= (
-                    ~ClimateEntityFeature.TARGET_TEMPERATURE
+                self._attr_supported_features |= (
+                    ClimateEntityFeature.TARGET_TEMPERATURE
                 )
             case _:
                 self._attr_hvac_action = None
@@ -230,16 +243,33 @@ class LucidClimate(LucidBaseEntity, ClimateEntity):
                 )
                 raise NotImplementedError()
 
-        await self.async_set_temperature(temperature=target)
+        await self.async_set_temperature(
+            **{ATTR_TEMPERATURE: target, ATTR_HVAC_MODE: hvac_mode}
+        )
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
-        """Set temperature."""
-        temperature = kwargs.get("temperature")
+        """Set temperature, starting or stopping climate if a mode is given."""
+        temperature = kwargs.get(ATTR_TEMPERATURE)
+        requested_mode = kwargs.get(ATTR_HVAC_MODE)
 
         hvac_mode = self.hvac_mode
 
         _LOGGER.info("async_set_temperature: %r", kwargs)
         _LOGGER.info("hvac_mode: %r", hvac_mode)
+
+        if requested_mode == HVACMode.OFF:
+            temperature = None
+        elif (
+            requested_mode is None
+            and hvac_mode == HVACMode.OFF
+            and temperature is not None
+        ):
+            # set_cabin_temperature would start climate. A target alone should
+            # not, so keep it for the next start.
+            self._next_target = temperature
+            self._attr_target_temperature = temperature
+            self.async_write_ha_state()
+            return
 
         _LOGGER.debug(
             "Setting temperature of %s to %r",
@@ -249,6 +279,10 @@ class LucidClimate(LucidBaseEntity, ClimateEntity):
 
         try:
             await self.api.set_cabin_temperature(self.vehicle, temperature)
+            if hvac_mode == HVACMode.OFF and temperature is not None:
+                # Show what was asked for until the car reports it has started
+                self._next_target = temperature
+                self._attr_target_temperature = temperature
             await self._expect_update()
             self.async_write_ha_state()
         except APIError as ex:
